@@ -1,13 +1,10 @@
 """Sanity sweep for the linear-Go solver.
 
 Usage:
-    python3 testrun.py                 # quick sanity: n = 1..5, 10s each
-    python3 testrun.py --n 6 --t 30    # custom max n and per-board time
-    python3 testrun.py --csv out.csv   # write full CSV, n = 1..10, 60s each
-
-Exact values match the minimax value of the resolved game tree; timed-out
-rows give the score at the deepest completed depth (a bounded lookahead
-value, not a proof).
+    python3 testrun.py                          # n=1..5, 10s each, basic=prune
+    python3 testrun.py --n 6 --t 120            # deeper
+    python3 testrun.py --csv out.csv            # write CSV
+    python3 testrun.py --cycle-rule draw        # override basic-ko convention
 """
 
 import argparse
@@ -20,17 +17,20 @@ from lineargo.engine import Board
 from lineargo.solver import iterative_deepening
 
 
-FIELDS = ["n", "rule", "score", "completed_depth", "exact", "timed_out",
-          "best_move", "nodes", "mean_branch", "max_branch", "time_s"]
+FIELDS = ["n", "rule", "cycle_rule", "score", "completed_depth", "exact",
+          "timed_out", "best_move", "nodes", "mean_branch", "max_branch", "time_s"]
 
 
-def run_one(n: int, rule: str, time_limit_s: float) -> dict:
+def run_one(n, rule, time_limit_s, cycle_rule):
     board = Board(n, rule)
     t0 = time.monotonic()
-    r = iterative_deepening(board, time_limit_s=time_limit_s)
+    if rule == "basic":
+        r = iterative_deepening(board, time_limit_s=time_limit_s, cycle_rule=cycle_rule)
+    else:
+        r = iterative_deepening(board, time_limit_s=time_limit_s)
     dt = time.monotonic() - t0
 
-    per_depth: dict[int, list[int]] = defaultdict(list)
+    per_depth = defaultdict(list)
     for d, width in r.branching:
         per_depth[d].append(width)
 
@@ -42,13 +42,13 @@ def run_one(n: int, rule: str, time_limit_s: float) -> dict:
     else:
         mean_branch = max_branch = 0
 
-    exact = r.max_depth_reached < r.completed_depth
     return dict(
         n=n,
         rule=rule,
+        cycle_rule=cycle_rule if rule == "basic" else "-",
         score=r.score,
         completed_depth=r.completed_depth,
-        exact=exact,
+        exact=r.max_depth_reached < r.completed_depth,
         timed_out=r.timed_out,
         best_move=r.best_move,
         nodes=r.nodes,
@@ -58,29 +58,31 @@ def run_one(n: int, rule: str, time_limit_s: float) -> dict:
     )
 
 
-def fmt(row: dict) -> str:
+def fmt(row):
     flag = "TIMEOUT" if row["timed_out"] else ("exact" if row["exact"] else "bounded")
     return (
-        f"n={row['n']:2d} {row['rule']:5s} "
+        f"n={row['n']:2d} {row['rule']:5s} {row['cycle_rule']:5s} "
         f"score={row['score']:4d} "
         f"depth={row['completed_depth']:2d} {flag:7s} "
         f"nodes={row['nodes']:>10d} "
-        f"branch(mean/max)={row['mean_branch']}/{row['max_branch']} "
+        f"branch={row['mean_branch']}/{row['max_branch']} "
         f"{row['time_s']:6.2f}s"
     )
 
 
-def main() -> int:
+def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--n", type=int, default=5, help="max board size (default 5)")
-    ap.add_argument("--t", type=float, default=10.0, help="seconds per board (default 10)")
-    ap.add_argument("--csv", type=str, default=None, help="write results to CSV")
+    ap.add_argument("--n", type=int, default=5)
+    ap.add_argument("--t", type=float, default=10.0)
+    ap.add_argument("--csv", type=str, default=None)
+    ap.add_argument("--cycle-rule", type=str, default="prune",
+                    choices=["prune", "draw"])
     args = ap.parse_args()
 
     rows = []
     for rule in ("basic", "psk"):
         for n in range(1, args.n + 1):
-            row = run_one(n, rule, args.t)
+            row = run_one(n, rule, args.t, args.cycle_rule)
             rows.append(row)
             print(fmt(row), flush=True)
 
