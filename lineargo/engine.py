@@ -169,7 +169,7 @@ class Board:
         if is_pass:
             candidate = old_board
             captured = 0
-            # A pass clears basic-ko lookback. MIGOS-style pass-lifting is not modeled.
+            # basic ko: ban 1-step return; cleared on pass
             self._basic_ko_position = None
             self._pass_count += 1
             self._last_move = (None, player, 0)

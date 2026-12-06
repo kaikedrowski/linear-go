@@ -1,0 +1,7 @@
+n,rule,score,best_move,nodes,max_depth,mean_branch,max_branch,time_s,timed_out
+1,basic,0,pass,3,2,1.0,1,0.0,False
+2,basic,0,pass,23,5,1.5,3,0.0,False
+3,basic,3,1,481,20,1.96,4,0.002,False
+4,basic,4,1,830042,63,2.12,5,3.404,False
+5,basic,,,,,,,60,True
+6,basic,,,,,,,60,True
