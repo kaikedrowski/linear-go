@@ -1,0 +1,7 @@
+n,rule,cycle_rule,score,completed_depth,exact,timed_out,best_move,nodes,mean_branch,max_branch,time_s
+1,psk,-,0,2,True,False,pass,5,1.0,1,0.008
+2,psk,-,0,8,True,False,pass,45,2.0,3,0.016
+3,psk,-,3,31,True,False,1,351,2.12,4,0.025
+4,psk,-,4,64,True,False,1,3976,2.4,5,0.083
+5,psk,-,0,128,True,False,2,467592,2.73,6,7.0
+6,psk,-,1,64,False,True,1,566315869,3.19,7,10800.002

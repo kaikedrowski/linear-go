@@ -1,0 +1,7 @@
+n,rule,cycle_rule,score,completed_depth,exact,timed_out,best_move,nodes,mean_branch,max_branch,time_s
+1,basic,prune,0,2,True,False,pass,5,1.0,1,0.009
+2,basic,prune,0,8,True,False,pass,44,2.0,3,0.015
+3,basic,prune,3,16,True,False,1,139,2.3,4,0.027
+4,basic,prune,4,32,True,False,1,732,2.56,5,0.036
+5,basic,prune,5,128,True,False,2,284929,2.83,6,3.464
+6,basic,prune,1,64,False,True,1,712603494,3.28,7,10800.002

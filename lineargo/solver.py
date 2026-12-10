@@ -264,63 +264,30 @@ def alphabeta(
 # bans every board already played. So a stored result cannot simply be
 # looked up by position.
 #
-# Each stored result therefore records every outside fact its search
-# looked at: the states (basic) or candidate boards (psk) that were
-# checked against the line above it, as a bitset `q`, plus which of those
-# were on that line, `hits`. Given the same position, remaining depth and
-# answers to those checks, the search below it plays out exactly the same,
-# so the result is reused only when `q & line == hits` for the current
-# line. This keeps results identical to _search_root.
+# Each stored result therefore records the outside facts it depends on:
+# the states (basic) or candidate boards (psk) that were checked against
+# the line above it, as a bitset `q`, plus which of those were on that
+# line, `hits`. Given the same position, remaining depth and answers to
+# those checks, the result still holds, so it is reused only when
+# `q & line == hits` for the current line. This keeps results identical
+# to _search_root.
+#
+# A cutoff result (max node >= beta, min node <= alpha) follows from the
+# move that caused the cutoff alone, so it records only that move's
+# dependencies. Smaller `q` sets match more lines and get reused more.
 # ---------------------------------------------------------------------------
 
 _EXACT, _LOWER, _UPPER = 0, 1, 2
 
-# Stored results kept per position, newest first.
-_BUCKET = 8
-
-
-def _ordered_moves(
-    board: Board,
-    bit: Callable[[tuple], int],
-) -> tuple[list[int | str], int]:
-    """
-    Legal moves in the same order as _order_moves(board, board.legal_moves()),
-    computing each candidate once. Also returns the bits of every candidate
-    board checked against the psk history (0 under basic ko).
-    """
-    psk = board.ko_rule == "psk"
-    cur = board._board
-    ko = board._basic_ko_position
-    history = board._history
-    mid = (board.n - 1) / 2.0
-    queried = 0
-    scored = []
-
-    for idx in range(board.n):
-        if cur[idx] != ".":
-            continue
-        try:
-            cand, caps = board._candidate(idx)
-        except ValueError:
-            continue
-        if psk:
-            queried |= bit(cand)
-            if cand in history:
-                continue
-        elif ko is not None and cand == ko:
-            continue
-        scored.append((-caps, abs(idx - mid), idx))
-
-    scored.sort()
-    moves: list[int | str] = [idx for _, _, idx in scored]
-    moves.append("pass")
-    return moves, queried
+# Stored results kept per position, most recently used first. Fewer than
+# about 32 makes the search much slower.
+_BUCKET = 64
 
 
 class _Table:
     """Transposition table shared by the iterations of one search."""
 
-    __slots__ = ("bits", "entries")
+    __slots__ = ("bits", "entries", "gen", "areas")
 
     def __init__(self) -> None:
         # state (basic) or board (psk) -> its own single-bit int
@@ -331,6 +298,10 @@ class _Table:
         #          reused at exactly `need` remaining depth.
         #   need - otherwise, the minimum remaining depth for reuse.
         self.entries: dict[tuple, list[tuple]] = {}
+        # (position, turn) -> (candidate placements, their bits).
+        self.gen: dict[tuple, tuple] = {}
+        # position -> area score difference.
+        self.areas: dict[tuple, int] = {}
 
 
 def _search_root_tt(
@@ -340,16 +311,34 @@ def _search_root_tt(
     first_move: int | str | None,
     cycle_rule: str,
     table: _Table,
+    alpha: int = -INF,
+    beta: int = INF,
 ) -> SearchResult:
-    """Run one fixed-depth alpha-beta search, reusing results from `table`."""
+    """
+    Run one fixed-depth alpha-beta search, reusing results from `table`.
+
+    With a narrow window (alpha, beta) the score is a bound, as in any
+    fail-soft alpha-beta: <= alpha means the value is at most the score,
+    >= beta means it is at least the score.
+
+    The game state is tracked here rather than through board.play/undo:
+    a state is (position, turn, basic-ko position, consecutive passes),
+    as in Board, and each position's candidate moves come from
+    Board._candidate once, then are cached in the table.
+    """
 
     if cycle_rule not in ("prune", "draw"):
         raise ValueError("cycle_rule must be 'prune' or 'draw'")
 
     psk = board.ko_rule == "psk"
     prune = cycle_rule == "prune"
+    n = board.n
+    mid = (n - 1) / 2.0
     bits = table.bits
     entries = table.entries
+    gen = table.gen
+    areas = table.areas
+    scratch = Board(n, board.ko_rule)
 
     nodes = 0
     deepest = 0
@@ -364,11 +353,38 @@ def _search_root_tt(
             b = bits[key] = 1 << len(bits)
         return b
 
-    def current_score() -> int:
-        black, white, _ = board.score()
-        return black - white
+    def candidates(cur: tuple, turn: str):
+        """Non-suicide placements in _order_moves order: [(index, board, bit)]."""
+        g = gen.get((cur, turn))
+        if g is None:
+            scratch._board = cur
+            scratch._turn = turn
+            scored = []
+            for idx in range(n):
+                if cur[idx] != ".":
+                    continue
+                try:
+                    cand, caps = scratch._candidate(idx)
+                except ValueError:
+                    continue
+                scored.append((-caps, abs(idx - mid), idx, cand))
+            scored.sort()
+            lst = [(idx, cand, bit(cand) if psk else 0) for _, _, idx, cand in scored]
+            queried = 0
+            for _, _, b in lst:
+                queried |= b
+            g = gen[(cur, turn)] = (lst, queried)
+        return g
 
-    def search(depth: int, alpha: int, beta: int, line: int):
+    def area(cur: tuple) -> int:
+        s = areas.get(cur)
+        if s is None:
+            scratch._board = cur
+            black, white, _ = scratch.score()
+            s = areas[cur] = black - white
+        return s
+
+    def search(depth, alpha, beta, line, cur, turn, ko, passes):
         """
         Returns (value, best_move, q, dl, span). `line` is the bitset of
         states above this node (basic) or of the boards played (psk);
@@ -383,21 +399,17 @@ def _search_root_tt(
         if depth > deepest:
             deepest = depth
 
-        if board.game_over():
-            return current_score(), None, 0, False, -1
+        # Two consecutive passes end the game.
+        if passes >= 2:
+            return area(cur), None, 0, False, -1
 
         if psk:
-            key = (board._board, board._turn, board._pass_count)
+            key = (cur, turn, passes)
             own = 0
             # Every line reaching this position contains this board.
-            outside = line & ~bit(board._board)
+            outside = line & ~bit(cur)
         else:
-            key = (
-                board._board,
-                board._basic_ko_position,
-                board._pass_count,
-                board._turn,
-            )
+            key = (cur, ko, passes, turn)
             own = bit(key)
             if key in path_seen:
                 return (LOOP if prune else 0), None, own, False, -1
@@ -405,13 +417,14 @@ def _search_root_tt(
 
         remaining = max_depth - depth
         if remaining <= 0:
-            return current_score(), None, own, True, 0
+            return area(cur), None, own, True, 0
 
         hint = None
         bucket = entries.get(key)
         if bucket is not None and depth > 0:
             hint = bucket[0][6]
-            for value, flag, need, dl, q, hits, best in bucket:
+            for i, entry in enumerate(bucket):
+                value, flag, need, dl, q, hits, best = entry
                 if (q & outside) != hits:
                     continue
                 if (remaining != need) if dl else (remaining < need):
@@ -421,19 +434,30 @@ def _search_root_tt(
                     or (flag == _LOWER and value >= beta)
                     or (flag == _UPPER and value <= alpha)
                 ):
+                    if i:
+                        # Keep recently useful results at the front.
+                        del bucket[i]
+                        bucket.insert(0, entry)
                     return value, best, q, dl, need - 1
 
-        moves, q = _ordered_moves(board, bit)
+        cands, q = candidates(cur, turn)
+        if psk:
+            # A placement is illegal if its board was already played.
+            moves = [c for c in cands if not (line & c[2])]
+        elif ko is not None:
+            moves = [c for c in cands if c[1] != ko]
+        else:
+            moves = list(cands)
+        moves.append(("pass", cur, 0))
         q |= own
 
-        if depth == 0:
-            # Same root ordering as _search_root.
-            if first_move is not None and first_move in moves:
-                moves.remove(first_move)
-                moves.insert(0, first_move)
-        elif hint is not None and hint != moves[0] and hint in moves:
-            moves.remove(hint)
-            moves.insert(0, hint)
+        front = first_move if depth == 0 else hint
+        if front is not None and moves[0][0] != front:
+            for j, c in enumerate(moves):
+                if c[0] == front:
+                    del moves[j]
+                    moves.insert(0, c)
+                    break
 
         _record_width(branching, depth, len(moves))
 
@@ -441,25 +465,33 @@ def _search_root_tt(
         if not psk:
             path_seen.add(key)
 
-        maximizing = board._turn == "B"
+        next_turn = "W" if turn == "B" else "B"
+        maximizing = turn == "B"
         alpha0, beta0 = alpha, beta
         value = -INF if maximizing else INF
         best: int | str | None = None
         any_non_loop = False
         dl = False
         span = 0
+        # Dependencies of the best move alone, for a cutoff result.
+        best_q = 0
+        best_dl = False
+        best_span = 0
 
         try:
-            for move in moves:
-                board.play(move)
-                try:
-                    if psk:
-                        child_line = line | bit(board._board)
+            for move, cand, cbit in moves:
+                if psk:
+                    child_line = line | cbit
+                if move == "pass":
                     child, _, cq, cdl, cspan = search(
-                        depth + 1, alpha, beta, child_line
+                        depth + 1, alpha, beta, child_line,
+                        cur, next_turn, None, passes + 1,
                     )
-                finally:
-                    board.undo()
+                else:
+                    child, _, cq, cdl, cspan = search(
+                        depth + 1, alpha, beta, child_line,
+                        cand, next_turn, cur, 0,
+                    )
 
                 q |= cq
                 if cdl:
@@ -477,6 +509,7 @@ def _search_root_tt(
                     if child > value:
                         value = child
                         best = move
+                        best_q, best_dl, best_span = cq | cbit, cdl, cspan + 1
                     if value > alpha:
                         alpha = value
                     if value >= beta:
@@ -485,6 +518,7 @@ def _search_root_tt(
                     if child < value:
                         value = child
                         best = move
+                        best_q, best_dl, best_span = cq | cbit, cdl, cspan + 1
                     if value < beta:
                         beta = value
                     if value <= alpha:
@@ -499,8 +533,12 @@ def _search_root_tt(
             value, best, flag = 0, None, _EXACT
         elif value <= alpha0:
             flag = _UPPER
+            if not maximizing:
+                q, dl, span = own | best_q, best_dl, best_span
         elif value >= beta0:
             flag = _LOWER
+            if maximizing:
+                q, dl, span = own | best_q, best_dl, best_span
         else:
             flag = _EXACT
 
@@ -514,12 +552,22 @@ def _search_root_tt(
 
         return value, best, q, dl, span
 
+    if board.game_over():
+        black, white, _ = board.score()
+        return SearchResult(
+            best_move="pass", score=black - white, nodes=1,
+            max_depth_reached=0, branching={}, depth_limited=False,
+        )
+
     root_line = 0
     if psk:
         for b in board._history:
             root_line |= bit(b)
 
-    score, best_move, _, depth_limited, _ = search(0, -INF, INF, root_line)
+    score, best_move, _, depth_limited, _ = search(
+        0, alpha, beta, root_line,
+        board._board, board._turn, board._basic_ko_position, board._pass_count,
+    )
 
     if best_move is None:
         best_move = "pass"
@@ -654,3 +702,119 @@ def iterative_deepening(
         k = min(k * 2, depth_cap)
 
     return best
+
+
+@dataclass
+class SolveResult:
+    # The exact value, or None if it was not proven.
+    score: int | None
+    # Proven bounds: lower <= value <= upper.
+    lower: int
+    upper: int
+    # A move that achieves at least `lower` (None if lower was never raised).
+    best_move: int | str | None
+    nodes: int
+    searches: int
+    # The depth limit of the latest search.
+    depth: int = 0
+    timed_out: bool = False
+    # The search reached depth_cap and still depended on it, so the
+    # bounds could not be closed.
+    depth_capped: bool = False
+
+
+def solve(
+    board: Board,
+    time_limit_s: float,
+    guess: int = 0,
+    cycle_rule: str = "prune",
+    depth_cap: int | None = None,
+    start_depth: int = 64,
+    on_search: Callable[[SolveResult], None] | None = None,
+) -> SolveResult:
+    """
+    Find the exact value with MTD(f): narrow-window searches sharing one
+    transposition table, until the proven bounds meet.
+
+    The value is an area-score difference, so it lies in [-n, n]. With a
+    correct guess it takes two searches (value >= guess, value <= guess);
+    each wrong guess costs a few more. Narrow windows prune far more than
+    a full window.
+
+    The searches run at a depth limit that doubles from start_depth up to
+    depth_cap. Only a search whose result did not depend on the limit
+    proves a bound; once the bounds meet, the value is exact. Limiting the
+    depth keeps the search out of very long ko fights until it needs them,
+    and results that never reached the limit carry over to the next depth.
+
+    on_search, if given, is called with the bounds after each search.
+    """
+
+    if time_limit_s <= 0:
+        raise ValueError("time_limit_s must be positive")
+
+    if depth_cap is None:
+        depth_cap = 3**board.n + 4
+
+    if sys.getrecursionlimit() < depth_cap + 200:
+        sys.setrecursionlimit(depth_cap + 200)
+
+    deadline = time.monotonic() + time_limit_s
+    table = _Table()
+    n = board.n
+    result = SolveResult(
+        score=None, lower=-n, upper=n, best_move=None, nodes=0, searches=0
+    )
+    g = min(max(guess, -n), n)
+    k = max(1, min(start_depth, depth_cap))
+
+    while True:
+        # MTD(f) for the depth-k value; its bounds may depend on k.
+        lo_k, hi_k = -n, n
+
+        while lo_k < hi_k:
+            beta = g + 1 if g == lo_k else g
+            result.depth = k
+            try:
+                r = _search_root_tt(
+                    board, k, deadline, None, cycle_rule, table,
+                    alpha=beta - 1, beta=beta,
+                )
+            except SearchTimeout as exc:
+                result.nodes += exc.nodes
+                result.timed_out = True
+                return result
+
+            result.nodes += r.nodes
+            result.searches += 1
+
+            g = r.score
+            if g < beta:
+                hi_k = min(hi_k, g)
+                if not r.depth_limited:
+                    result.upper = min(result.upper, g)
+            else:
+                lo_k = max(lo_k, g)
+                if not r.depth_limited:
+                    result.lower = max(result.lower, g)
+                    result.best_move = r.best_move
+
+            if lo_k > hi_k or result.lower > result.upper:
+                raise RuntimeError(
+                    f"inconsistent bounds: depth {k} [{lo_k}, {hi_k}], "
+                    f"proven [{result.lower}, {result.upper}]"
+                )
+            if result.lower == result.upper:
+                result.score = result.lower
+
+            if on_search is not None:
+                on_search(result)
+
+            if result.score is not None:
+                return result
+
+        if k >= depth_cap:
+            result.depth_capped = True
+            return result
+
+        k = min(2 * k, depth_cap)
