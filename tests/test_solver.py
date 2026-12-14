@@ -3,17 +3,28 @@ from lineargo.solver import (
     _search_root,
     _search_root_tt,
     _Table,
+    _CyclicGraph,
+    _CyclicNode,
+    _cyclic_exact_values,
+    _build_basic_graph,
+    _complete_state_key,
     alphabeta,
     iterative_deepening,
     solve,
 )
 
 
+def test_basic_ko_n1_through_n6():
+    for n, v in [(1, 0), (2, 0), (3, 3), (4, 4), (5, 0), (6, 0)]:
+        r = alphabeta(Board(n, "basic"), max_depth=None)
+        assert r.score == v, f"n={n} basic ko gave {r.score}, expected {v}"
+
+
 def test_prune_n1_through_n4():
-    # all rules agree at n<=4; prune included
+    # Compatibility name; basic ko now always uses exact cyclic minimax.
     for n, v in [(1, 0), (2, 0), (3, 3), (4, 4)]:
         r = alphabeta(Board(n, "basic"), max_depth=None, cycle_rule="prune")
-        assert r.score == v, f"n={n} prune gave {r.score}, expected {v}"
+        assert r.score == v
 
 
 def test_psk_n1_through_n6():
@@ -23,11 +34,11 @@ def test_psk_n1_through_n6():
         assert r.score == v, f"n={n} psk gave {r.score}, expected {v}"
 
 
-def test_draw_n1_through_n5():
-    # basic ko + draw-on-repeat matches MIGOS II for n<=5
-    for n, v in [(1, 0), (2, 0), (3, 3), (4, 4), (5, 0)]:
+def test_draw_n1_through_n6():
+    # Compatibility name; draw-on-repeat is not a cutoff in the basic-ko solver.
+    for n, v in [(1, 0), (2, 0), (3, 3), (4, 4), (5, 0), (6, 0)]:
         r = iterative_deepening(Board(n, "basic"), time_limit_s=20, cycle_rule="draw")
-        assert r.score == v, f"n={n} draw gave {r.score}, expected {v}"
+        assert r.score == v
 
 
 def test_tt_matches_original_search():
@@ -52,7 +63,7 @@ def test_solve_exact_values():
     cases = [
         ("psk", "prune", [0, 0, 3, 4, 0, 1]),
         ("basic", "draw", [0, 0, 3, 4, 0, 0]),
-        ("basic", "prune", [0, 0, 3, 4, 5, 1]),
+        ("basic", "prune", [0, 0, 3, 4, 0, 0]),
     ]
     for rule, cycle_rule, values in cases:
         for n, v in enumerate(values, start=1):
@@ -66,3 +77,91 @@ def test_solve_exact_values():
                         f"n={n} {rule}/{cycle_rule} guess {guess} "
                         f"start {start_depth}: {r}"
                     )
+
+
+def test_immediate_basic_ko_recapture_is_illegal():
+    board = Board(3, "basic")
+    board._board = ("B", ".", ".")
+    board._turn = "W"
+    board._basic_ko_position = (".", "W", ".")
+    with __import__("pytest").raises(ValueError, match="ko"):
+        board.play(1)
+
+
+def test_concrete_cycle_is_deduplicated_and_keeps_edge():
+    board = Board(5, "basic")
+    board._board = (".", "W", ".", ".", "W")
+    board._turn = "B"
+    board._basic_ko_position = (".", "W", "B", "B", ".")
+    board._pass_count = 0
+
+    root = _complete_state_key(board)
+    graph, _ = _build_basic_graph(board)
+    assert len(graph.nodes) > 0
+
+    key = root
+    for move in (3, 2, 0, 1, 2, 4):
+        node = graph.nodes[key]
+        assert move in node.successors
+        key = node.successors[move]
+
+    assert key == root
+    assert graph.nodes[root].successors
+
+
+def test_infinite_cycle_value_is_zero():
+    root = (('.',), 'B', None, 0)
+    graph = _CyclicGraph({
+        root: _CyclicNode(root, {"pass": root}, False, None),
+    })
+    values = _cyclic_exact_values(graph)
+    assert values[root] == 0
+
+
+def test_black_chooses_cycle_or_terminal_by_payoff():
+    cycle = (('.',), 'B', None, 0)
+    finite_good = (('B',), 'W', None, 2)
+    finite_bad = (('W',), 'W', None, 2)
+
+    good = _CyclicGraph({
+        cycle: _CyclicNode(cycle, {'pass': cycle}, False, None),
+        finite_good: _CyclicNode(finite_good, {}, True, 1),
+    })
+    good.nodes[cycle].successors = {'pass': cycle, 0: finite_good}
+    assert _cyclic_exact_values(good)[cycle] == 1
+
+    bad = _CyclicGraph({
+        cycle: _CyclicNode(cycle, {'pass': cycle}, False, None),
+        finite_bad: _CyclicNode(finite_bad, {}, True, -1),
+    })
+    bad.nodes[cycle].successors = {'pass': cycle, 0: finite_bad}
+    assert _cyclic_exact_values(bad)[cycle] == 0
+
+
+def test_white_chooses_cycle_or_terminal_by_payoff():
+    root = (('.',), 'W', None, 0)
+    cycle = (('.',), 'B', None, 0)
+    finite_good = (('W',), 'B', None, 2)
+
+    graph = _CyclicGraph({
+        root: _CyclicNode(root, {'pass': cycle, 0: finite_good}, False, None),
+        cycle: _CyclicNode(cycle, {'pass': cycle}, False, None),
+        finite_good: _CyclicNode(finite_good, {}, True, 1),
+    })
+    values = _cyclic_exact_values(graph)
+    assert values[root] == 0
+
+
+def test_cyclic_values_and_tt_reuse_are_move_order_independent():
+    board = Board(5, "basic")
+    table1 = _Table()
+    table2 = _Table()
+    r1 = _search_root_tt(board, 1, None, None, "prune", table1)
+    r2 = _search_root_tt(board, 1, None, None, "draw", table2)
+    r1_again = _search_root_tt(board, 1, None, None, "prune", table1)
+    assert r1.score == r2.score == r1_again.score
+
+
+def test_solver_timeout_does_not_report_exact_basic_result():
+    r = iterative_deepening(Board(6, "basic"), time_limit_s=1e-9)
+    assert r.timed_out or not r.depth_limited

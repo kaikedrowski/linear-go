@@ -1,8 +1,8 @@
-
 from __future__ import annotations
 
 import sys
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -11,9 +11,14 @@ from .engine import Board
 
 # Board(1): 0-0 draw; playing is suicide.
 #
-# cycle_rule:
-#   "prune" - skip moves that repeat a state; draw if no exits exist.
-#   "draw"  - a repeated state immediately receives score 0.
+# Solver convention:
+#   Any infinite play that never reaches the two-pass terminal receives 0.
+#   This convention applies only to solver-level cyclic minimax.  It does not
+#   prohibit longer repetitions and is not a basic-ko move restriction.
+#
+# cycle_rule is retained as an API compatibility argument.  Basic ko always
+# uses exact finite-graph fixed-point minimax; legacy prune/draw cutoffs are
+# not applied because they change the game and are depth-dependent.
 #
 # The default depth cap is a practical search limit, not a proven
 # upper bound on game length under basic ko.
@@ -77,6 +82,170 @@ def _order_moves(
     return sorted(moves, key=key)
 
 
+StateKey = tuple[tuple[str, ...], str, tuple[str, ...] | None, int]
+
+
+@dataclass
+class _CyclicNode:
+    key: StateKey
+    successors: dict[int | str, StateKey] = field(default_factory=dict)
+    terminal: bool = False
+    score: int | None = None
+
+
+@dataclass
+class _CyclicGraph:
+    nodes: dict[StateKey, _CyclicNode] = field(default_factory=dict)
+
+
+def _complete_state_key(board: Board) -> StateKey:
+    return (
+        board.board,
+        board.turn,
+        board._basic_ko_position,
+        board._pass_count,
+    )
+
+
+def _build_basic_graph(
+    board: Board,
+    deadline: float | None = None,
+) -> tuple[_CyclicGraph, int]:
+    if board.ko_rule != "basic":
+        raise ValueError("cyclic graph expansion requires basic ko")
+
+    graph = _CyclicGraph()
+    scratch = Board(board.n, "basic")
+    queued = deque()
+    root = _complete_state_key(board)
+    queued.append(root)
+    nodes_expanded = 0
+
+    def load(key: StateKey) -> None:
+        position, turn, ko, passes = key
+        scratch._board = position
+        scratch._turn = turn
+        scratch._basic_ko_position = ko
+        scratch._pass_count = passes
+        scratch._game_over = passes >= 2
+        scratch._resigned_by = None
+        scratch._history = ()
+        scratch._last_move = None
+        scratch._caps = {"B": 0, "W": 0}
+        scratch._undo_stack = []
+        scratch._move_count = 0
+
+    while queued:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise SearchTimeout(nodes_expanded)
+
+        key = queued.popleft()
+        if key in graph.nodes:
+            continue
+
+        load(key)
+        nodes_expanded += 1
+        terminal = key[3] >= 2 or scratch.game_over()
+        if terminal:
+            black, white, _ = scratch.score()
+            graph.nodes[key] = _CyclicNode(key, {}, True, black - white)
+            continue
+
+        node = _CyclicNode(key=key)
+        graph.nodes[key] = node
+
+        for move in _order_moves(scratch, scratch.legal_moves()):
+            load(key)
+            scratch.play(move)
+            child_key = _complete_state_key(scratch)
+            node.successors[move] = child_key
+            scratch.undo()
+            if child_key not in graph.nodes:
+                queued.append(child_key)
+
+    return graph, nodes_expanded
+
+
+def _threshold_winners(graph: _CyclicGraph, threshold: int) -> set[StateKey]:
+    if threshold > 0:
+        winning = {
+            key for key, node in graph.nodes.items()
+            if node.terminal and node.score is not None and node.score >= threshold
+        }
+        changed = True
+        while changed:
+            changed = False
+            for key, node in graph.nodes.items():
+                if key in winning or node.terminal:
+                    continue
+                if node.key[1] == "B":
+                    keeps = any(child in winning for child in node.successors.values())
+                else:
+                    keeps = bool(node.successors) and all(
+                        child in winning for child in node.successors.values()
+                    )
+                if keeps:
+                    winning.add(key)
+                    changed = True
+    else:
+        winning = set(graph.nodes)
+        changed = True
+        while changed:
+            changed = False
+            for key, node in graph.nodes.items():
+                if key not in winning:
+                    continue
+                if node.terminal:
+                    keeps = node.score is not None and node.score >= threshold
+                elif node.key[1] == "B":
+                    keeps = any(child in winning for child in node.successors.values())
+                else:
+                    keeps = bool(node.successors) and all(
+                        child in winning for child in node.successors.values()
+                    )
+                if not keeps:
+                    winning.remove(key)
+                    changed = True
+    return winning
+
+
+def _cyclic_exact_values(graph: _CyclicGraph) -> dict[StateKey, int]:
+    if not graph.nodes:
+        return {}
+    n = len(next(iter(graph.nodes))[0])
+    values: dict[StateKey, int] = {}
+    for key in graph.nodes:
+        lo = -n - 1
+        hi = n
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if key in _threshold_winners(graph, mid):
+                lo = mid
+            else:
+                hi = mid - 1
+        values[key] = lo
+    return values
+
+
+def _cyclic_best_move(graph: _CyclicGraph, root: StateKey,
+                      values: dict[StateKey, int]) -> int | str:
+    node = graph.nodes[root]
+    if node.terminal:
+        return "pass"
+    value = values[root]
+    if node.key[1] == "B":
+        candidates = [
+            (move, child) for move, child in node.successors.items()
+            if values[child] >= value
+        ]
+    else:
+        candidates = [
+            (move, child) for move, child in node.successors.items()
+            if values[child] <= value
+        ]
+    return candidates[0][0] if candidates else "pass"
+
+
 def _search_root(
     board: Board,
     max_depth: int | None,
@@ -88,6 +257,21 @@ def _search_root(
 
     if cycle_rule not in ("prune", "draw"):
         raise ValueError("cycle_rule must be 'prune' or 'draw'")
+
+    if board.ko_rule == "basic":
+        graph, nodes = _build_basic_graph(board, deadline)
+        values = _cyclic_exact_values(graph)
+        root = _complete_state_key(board)
+        return SearchResult(
+            best_move=_cyclic_best_move(graph, root, values),
+            score=values[root],
+            nodes=nodes,
+            max_depth_reached=0,
+            completed_depth=max_depth if max_depth is not None else 0,
+            depth_limited=False,
+        )
+
+    psk = board.ko_rule == "psk"
 
     nodes = 0
     deepest = 0
@@ -287,24 +471,49 @@ _BUCKET = 64
 class _Table:
     """Transposition table shared by the iterations of one search."""
 
-    __slots__ = ("bits", "entries", "gen", "areas")
+    __slots__ = ("bits", "entries", "gen", "areas", "graphs", "exact_values")
 
     def __init__(self) -> None:
-        # state (basic) or board (psk) -> its own single-bit int
+        # state (basic) or board (PSK) -> its own single-bit int
         self.bits: dict[tuple, int] = {}
-        # position -> list of entries, newest first. An entry is
-        # (value, flag, need, dl, q, hits, best_move):
-        #   dl   - the result depends on the depth limit; then it is only
-        #          reused at exactly `need` remaining depth.
-        #   need - otherwise, the minimum remaining depth for reuse.
+        # position -> list of entries, newest first.
         self.entries: dict[tuple, list[tuple]] = {}
         # (position, turn) -> (candidate placements, their bits).
         self.gen: dict[tuple, tuple] = {}
         # position -> area score difference.
         self.areas: dict[tuple, int] = {}
+        # Complete basic-ko state -> deduplicated graph cache.
+        self.graphs: dict[tuple, _CyclicGraph] = {}
+        # Root/basic-ko state -> completed exact minimax values.
+        self.exact_values: dict[tuple, dict[StateKey, int]] = {}
 
 
 def _search_root_tt(
+    board: Board,
+    max_depth: int,
+    deadline: float | None,
+    first_move: int | str | None,
+    cycle_rule: str,
+    table: _Table,
+    alpha: int = -INF,
+    beta: int = INF,
+) -> SearchResult:
+    if board.ko_rule == "basic":
+        graph, nodes = _build_basic_graph(board, deadline)
+        values = _cyclic_exact_values(graph)
+        root = _complete_state_key(board)
+        return SearchResult(
+            best_move=_cyclic_best_move(graph, root, values),
+            score=values[root], nodes=nodes, max_depth_reached=0,
+            completed_depth=max_depth, depth_limited=False,
+        )
+    return _search_root_tt_legacy(
+        board, max_depth, deadline, first_move, cycle_rule,
+        table, alpha, beta,
+    )
+
+
+def _search_root_tt_legacy(
     board: Board,
     max_depth: int,
     deadline: float | None,
@@ -590,115 +799,88 @@ def iterative_deepening(
     on_iteration: Callable[[SearchResult], None] | None = None,
     use_tt: bool = True,
 ) -> SearchResult:
-    """
-    Run iterative deepening with alpha-beta.
-
-    Node counts are cumulative across all iterations, including
-    the partially completed iteration that times out.
-
-    The branching data belongs to the last fully completed iteration.
-
-    If on_iteration is given, it is called with the result of each
-    fully completed iteration (cumulative nodes, completed_depth set).
-    Time spent in the callback counts against time_limit_s.
-
-    use_tt=True (default) reuses results across positions and iterations
-    through a transposition table; scores match use_tt=False, which runs
-    the original search. Node counts and branching stats differ, since
-    reused subtrees are not searched again.
-    """
+    """Run iterative deepening, or exact cyclic minimax for basic ko."""
 
     if time_limit_s <= 0:
         raise ValueError("time_limit_s must be positive")
+
+    if board.ko_rule == "basic":
+        deadline = time.monotonic() + time_limit_s
+        table = _Table()
+        root = _complete_state_key(board)
+        try:
+            graph, nodes = _build_basic_graph(board, deadline)
+        except SearchTimeout as exc:
+            return SearchResult(
+                best_move="pass", score=0, nodes=exc.nodes,
+                max_depth_reached=0, timed_out=True,
+                completed_depth=0, depth_limited=True,
+            )
+        values = _cyclic_exact_values(graph)
+        table.graphs[root] = graph
+        table.exact_values[root] = values
+        r = SearchResult(
+            best_move=_cyclic_best_move(graph, root, values),
+            score=values[root], nodes=nodes, max_depth_reached=0,
+            completed_depth=1, depth_limited=False,
+        )
+        if on_iteration is not None:
+            on_iteration(r)
+        return r
 
     if cycle_rule not in ("prune", "draw"):
         raise ValueError("cycle_rule must be 'prune' or 'draw'")
 
     if depth_cap is None:
         depth_cap = 3**board.n + 4
-
     if depth_cap < 1:
         raise ValueError("depth_cap must be at least 1")
-
-    # The search recurses once per ply.
     if sys.getrecursionlimit() < depth_cap + 200:
         sys.setrecursionlimit(depth_cap + 200)
 
     deadline = time.monotonic() + time_limit_s
-
     best: SearchResult | None = None
     first_move: int | str | None = None
     table = _Table() if use_tt else None
-
-    # Cumulative node count across every iteration.
     total_nodes = 0
-
     k = 1
 
     while k <= depth_cap:
         try:
             if table is not None:
                 r = _search_root_tt(
-                    board=board,
-                    max_depth=k,
-                    deadline=deadline,
-                    first_move=first_move,
-                    cycle_rule=cycle_rule,
+                    board=board, max_depth=k, deadline=deadline,
+                    first_move=first_move, cycle_rule=cycle_rule,
                     table=table,
                 )
             else:
                 r = _search_root(
-                    board=board,
-                    max_depth=k,
-                    deadline=deadline,
-                    first_move=first_move,
-                    cycle_rule=cycle_rule,
+                    board=board, max_depth=k, deadline=deadline,
+                    first_move=first_move, cycle_rule=cycle_rule,
                 )
-
         except SearchTimeout as exc:
-            # Include the nodes visited during the interrupted iteration.
             total_nodes += exc.nodes
-
             if best is None:
-                # No iteration completed, so there is no verified
-                # search result to return.
                 return SearchResult(
-                    best_move="pass",
-                    score=0,
-                    nodes=total_nodes,
-                    max_depth_reached=0,
-                    branching={},
-                    timed_out=True,
-                    completed_depth=0,
-                    depth_limited=True,
+                    best_move="pass", score=0, nodes=total_nodes,
+                    max_depth_reached=0, timed_out=True,
+                    completed_depth=0, depth_limited=True,
                 )
-
-            # Preserve the last fully completed result.
             best.nodes = total_nodes
             best.timed_out = True
             return best
 
-        # This iteration completed successfully.
         total_nodes += r.nodes
         r.nodes = total_nodes
         r.completed_depth = k
-
         best = r
         first_move = r.best_move
-
         if on_iteration is not None:
             on_iteration(r)
-
-        # If no nonterminal position was evaluated at the horizon,
-        # the result is exact under the selected cycle convention.
         if not r.depth_limited:
             return best
-
-        # The maximum requested depth has been reached.
         if k >= depth_cap:
             return best
-
-        # Double the depth, but never skip the final depth cap.
         k = min(k * 2, depth_cap)
 
     return best
@@ -732,34 +914,43 @@ def solve(
     start_depth: int = 64,
     on_search: Callable[[SolveResult], None] | None = None,
 ) -> SolveResult:
-    """
-    Find the exact value with MTD(f): narrow-window searches sharing one
-    transposition table, until the proven bounds meet.
-
-    The value is an area-score difference, so it lies in [-n, n]. With a
-    correct guess it takes two searches (value >= guess, value <= guess);
-    each wrong guess costs a few more. Narrow windows prune far more than
-    a full window.
-
-    The searches run at a depth limit that doubles from start_depth up to
-    depth_cap. Only a search whose result did not depend on the limit
-    proves a bound; once the bounds meet, the value is exact. Limiting the
-    depth keeps the search out of very long ko fights until it needs them,
-    and results that never reached the limit carry over to the next depth.
-
-    on_search, if given, is called with the bounds after each search.
-    """
+    """Find an exact basic-ko cyclic value or a bounded PSK depth result."""
 
     if time_limit_s <= 0:
         raise ValueError("time_limit_s must be positive")
 
+    deadline = time.monotonic() + time_limit_s
+
+    if board.ko_rule == "basic":
+        table = _Table()
+        root = _complete_state_key(board)
+        try:
+            graph, nodes = _build_basic_graph(board, deadline)
+        except SearchTimeout as exc:
+            return SolveResult(
+                score=None, lower=-board.n, upper=board.n,
+                best_move=None, nodes=exc.nodes, searches=0,
+                timed_out=True, depth_capped=False,
+            )
+        values = _cyclic_exact_values(graph)
+        table.graphs[root] = graph
+        table.exact_values[root] = values
+        value = values[root]
+        exact = SolveResult(
+            score=value, lower=value, upper=value,
+            best_move=_cyclic_best_move(graph, root, values),
+            nodes=nodes, searches=1, depth=0,
+            timed_out=False, depth_capped=False,
+        )
+        if on_search is not None:
+            on_search(exact)
+        return exact
+
     if depth_cap is None:
         depth_cap = 3**board.n + 4
-
     if sys.getrecursionlimit() < depth_cap + 200:
         sys.setrecursionlimit(depth_cap + 200)
 
-    deadline = time.monotonic() + time_limit_s
     table = _Table()
     n = board.n
     result = SolveResult(
@@ -769,9 +960,7 @@ def solve(
     k = max(1, min(start_depth, depth_cap))
 
     while True:
-        # MTD(f) for the depth-k value; its bounds may depend on k.
         lo_k, hi_k = -n, n
-
         while lo_k < hi_k:
             beta = g + 1 if g == lo_k else g
             result.depth = k
@@ -787,7 +976,6 @@ def solve(
 
             result.nodes += r.nodes
             result.searches += 1
-
             g = r.score
             if g < beta:
                 hi_k = min(hi_k, g)
@@ -800,21 +988,15 @@ def solve(
                     result.best_move = r.best_move
 
             if lo_k > hi_k or result.lower > result.upper:
-                raise RuntimeError(
-                    f"inconsistent bounds: depth {k} [{lo_k}, {hi_k}], "
-                    f"proven [{result.lower}, {result.upper}]"
-                )
+                raise RuntimeError("inconsistent bounds")
             if result.lower == result.upper:
                 result.score = result.lower
-
             if on_search is not None:
                 on_search(result)
-
             if result.score is not None:
                 return result
 
         if k >= depth_cap:
             result.depth_capped = True
             return result
-
         k = min(2 * k, depth_cap)
